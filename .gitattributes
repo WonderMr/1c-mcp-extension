@@ -4,3 +4,4 @@
 *.yml text eol=lf
 *.bsl text eol=crlf
 *.xml text eol=crlf
+*.patch -text
