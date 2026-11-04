@@ -30,7 +30,8 @@ for COMPONENT in $COMPONENTS; do
   SRC="$ROOT/toolkit/native_components/$COMPONENT"
   BUILD="$(mktemp -d)"
   echo "=== $COMPONENT -> $PLATFORM_FILE"
-  cmake -S "$SRC" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release "${EXTRA[@]}"
+  # ${EXTRA[@]+...}: bash 4.2 (CentOS 7 in manylinux2014) treats an empty array as unbound under set -u
+  cmake -S "$SRC" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release ${EXTRA[@]+"${EXTRA[@]}"}
   cmake --build "$BUILD" -j"$JOBS"
   LIB="$(find "$BUILD" -maxdepth 2 -type f \( -name "$COMPONENT.$SUFFIX" -o -name "lib$COMPONENT.$SUFFIX" \) | head -n 1)"
   [ -n "$LIB" ] || { echo "no $COMPONENT.$SUFFIX in $BUILD" >&2; exit 1; }
