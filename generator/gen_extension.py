@@ -30,6 +30,7 @@ builds all of them. Without --components only the Windows binaries from the tool
 """
 import argparse
 import datetime
+import hashlib
 import io
 import os
 import re
@@ -618,7 +619,10 @@ def component_bundle(name, template_bin, components_dir):
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as bundle:
         for (os_name, arch), data in sorted(entries.items()):
-            file_name = f"{'lib' if os_name != 'Windows' else ''}{name}_{os_name}_{arch}{suffix[os_name]}"
+            # The platform keeps installed components by file name (%APPDATA%\1C\1cv8\ExtCompT) and loads the
+            # installed copy again after an update; a content hash in the name makes a new build install anew
+            digest = hashlib.sha256(data).hexdigest()[:8]
+            file_name = f"{'lib' if os_name != 'Windows' else ''}{name}_{os_name}_{arch}_{digest}{suffix[os_name]}"
             info = zipfile.ZipInfo(file_name, date_time=(2026, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             bundle.writestr(info, data)
