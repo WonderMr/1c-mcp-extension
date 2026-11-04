@@ -1,0 +1,100 @@
+name: build
+
+# Native components of the toolkit for every OS of the 1C client, then the extension source with all of them
+# packed into ZIP bundles. The .cfe itself needs 1C Designer and is built locally (scripts/build_cfe.ps1).
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, Win32]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Build components (${{ matrix.arch }})
+        shell: pwsh
+        run: ./scripts/build_components.ps1 -Out components -Arch ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: components-windows-${{ matrix.arch }}
+          path: components
+
+  linux:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # manylinux2014 = glibc 2.17: the libraries load on old distributions too
+          - image: quay.io/pypa/manylinux2014_x86_64
+            platform: linux-x86_64.so
+          - image: quay.io/pypa/manylinux2014_i686
+            platform: linux-i386.so
+          - image: quay.io/pypa/manylinux2014_aarch64
+            platform: linux-ARM64.so
+            qemu: arm64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - if: matrix.qemu
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: ${{ matrix.qemu }}
+      - name: Build components (${{ matrix.platform }})
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work "${{ matrix.image }}" bash -c '
+            set -e
+            /opt/python/cp311-cp311/bin/python -m pip install --quiet cmake
+            export PATH=/opt/python/cp311-cp311/bin:$PATH
+            bash scripts/build_components.sh components "${{ matrix.platform }}"'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: components-${{ matrix.platform }}
+          path: components
+
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Build components (universal x86_64 + arm64)
+        run: bash scripts/build_components.sh components macos-x86_64.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: components-macos
+          path: components
+
+  extension:
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: components-*
+          path: components
+          merge-multiple: true
+      - name: Generate the extension source (all platforms)
+        run: python3 generator/gen_extension.py --components components --require-platforms 6 --out build/src
+      - uses: actions/upload-artifact@v4
+        with:
+          name: components-all
+          path: components
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extension-src
+          path: build/src
