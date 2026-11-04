@@ -81,6 +81,18 @@ COMMON_MODULES = [
 SETTINGS_FORM = "mcp_НастройкиMCP"
 SUBSYSTEM = "mcp_MCP"
 
+# BSP access management: in BSP configurations roles reach users only through access group profiles. These
+# modules are adopted only when the base dump (--base-config) has the method; the bodies are in own/Adopted.
+# Module, intercepted method, the module whose method must also be adopted (None: no dependency)
+BSP_ADOPTED = [
+    ("УправлениеДоступомПереопределяемый", "ПриЗаполненииПоставляемыхПрофилейГруппДоступа", None),
+    # Without it BSP removes the MCP roles of the profiles from administrators (users with ПолныеПрава)
+    ("УправлениеДоступомСлужебный", "ПриПодготовкеДополнительныхРолейАдминистратора",
+     "УправлениеДоступомПереопределяемый"),
+]
+ADOPTED_MODULE_FLAGS = ["Global", "ClientManagedApplication", "Server", "ExternalConnection",
+                        "ClientOrdinaryApplication", "ServerCall"]
+
 # The «your access» label at the top of the server form (text: form_additions.bsl, mcp_НастроитьФормуПоРежиму)
 ACCESS_LABEL = (
     '\t\t\t\t<LabelDecoration name="mcp_НадписьДоступ" id="9001">\n'
@@ -451,6 +463,36 @@ def common_module_xml(name, title, flags):
     return md_object("CommonModule", uid("module:" + name), body)
 
 
+def bsp_adopted_modules(config_dir):
+    """BSP_ADOPTED entries whose method exists in the configuration dump, with the module flags of the dump."""
+    found = {}
+    for module, method, depends_on in BSP_ADOPTED:
+        if depends_on and depends_on not in found:
+            continue
+        descriptor = os.path.join(config_dir, "CommonModules", module + ".xml")
+        source = os.path.join(config_dir, "CommonModules", module, "Ext", "Module.bsl")
+        if not (os.path.isfile(descriptor) and os.path.isfile(source)):
+            continue
+        if not re.search(rf"^\s*Процедура\s+{method}\s*\(", read_text(source), re.MULTILINE):
+            continue
+        xml = read_text(descriptor)
+        flags = {}
+        for flag in ADOPTED_MODULE_FLAGS:
+            value = re.search(rf"<{flag}>(true|false)</{flag}>", xml)
+            flags[flag] = value.group(1) if value else "false"
+        found[module] = flags
+    return found
+
+
+def adopted_module_xml(name, flags):
+    # Mapping to the configuration is by name (KeepMappingToExtendedConfigurationObjectsByIDs = false), so the
+    # descriptor needs no UUID of the base object; the flags must match the base module
+    body = (f"\t\t<Properties>\n\t\t\t<ObjectBelonging>Adopted</ObjectBelonging>\n\t\t\t<Name>{name}</Name>\n"
+            "\t\t\t<Comment/>\n" + "".join(f"\t\t\t<{flag}>{flags[flag]}</{flag}>\n" for flag in ADOPTED_MODULE_FLAGS)
+            + "\t\t</Properties>\n")
+    return md_object("CommonModule", uid("adopted-module:" + name), body)
+
+
 def subsystem_xml():
     body = (f"\t\t<Properties>\n\t\t\t<Name>{SUBSYSTEM}</Name>\n" + synonym("MCP") +
             "\t\t\t<Comment/>\n\t\t\t<IncludeHelpInContents>true</IncludeHelpInContents>\n"
@@ -654,6 +696,8 @@ def main():
     parser.add_argument("--components", help="native binaries per platform, see the module docstring")
     parser.add_argument("--require-platforms", type=int, default=0,
                         help="fail unless every cross-platform component has at least this many platforms")
+    parser.add_argument("--no-bsp", action="store_true",
+                        help="do not adopt BSP modules (access group profiles) even if --base-config has them")
     parser.add_argument("--out", default=os.path.join(REPO, "build", "src"))
     args = parser.parse_args()
 
@@ -748,13 +792,19 @@ def main():
           read_text(os.path.join(OWN, "CommonForms", SETTINGS_FORM, "Ext", "Form", "Module.bsl")))
     write(os.path.join(out, "Ext", "ManagedApplicationModule.bsl"),
           read_text(os.path.join(OWN, "Ext", "ManagedApplicationModule.bsl")))
+    adopted = {} if args.no_bsp or not args.base_config else bsp_adopted_modules(args.base_config)
+    for name, flags in adopted.items():
+        write(os.path.join(out, "CommonModules", name + ".xml"), adopted_module_xml(name, flags))
+        write(os.path.join(out, "CommonModules", name, "Ext", "Module.bsl"),
+              read_text(os.path.join(OWN, "Adopted", "CommonModules", name, "Ext", "Module.bsl")))
     children = ([("Language", base["language"]), ("Subsystem", SUBSYSTEM)] + [("Role", r[0]) for r in ROLES] +
-                [("CommonModule", m[0]) for m in COMMON_MODULES] + [("CommonForm", SETTINGS_FORM),
-                                                                    ("DataProcessor", DP_NAME)])
+                [("CommonModule", m[0]) for m in COMMON_MODULES] + [("CommonModule", m) for m in adopted] +
+                [("CommonForm", SETTINGS_FORM), ("DataProcessor", DP_NAME)])
     write(os.path.join(out, "Configuration.xml"), configuration_xml(args.version, children, base))
 
     print(f"{out}: version {args.version}, language {base['language']} {base['language_uuid']}, "
           f"interface {base['interface']}, compatibility {base['compat']}, toolkit {rev}")
+    print("BSP access group profiles: " + (", ".join(adopted) if adopted else "no (no BSP in --base-config)"))
     print("patches:\n" + "\n".join(report))
     print("component bundles:\n" + "\n".join(bundles))
 
