@@ -253,6 +253,19 @@ FORM_PATCHES = [
          old='Выполнить("НачатьПодключениеВнешнейКомпоненты(ОписаниеОповещения, Местоположение, Имя, '
              'ТипВнешнейКомпоненты.Native)");',
          new="mcp_Клиент.НачатьПодключениеКомпоненты(ОписаниеОповещения, Местоположение, Имя);", count=2),
+    dict(name="masking rules are common for the infobase: field rules (read)",
+         regex=r'ХранилищеОбщихНастроек\.Загрузить\("MCPToolkit", "ExecuteQueryFieldRules\.(v[12])"\)',
+         new=r'mcp_Политика.ЗагрузитьПравилаМаскирования("MCPToolkit", "ExecuteQueryFieldRules.\1")', count=9),
+    dict(name="masking rules are common for the infobase: regex rules (read)",
+         old='ХранилищеОбщихНастроек.Загрузить("ExecuteQueryRegexRules.v1", "rules")',
+         new='mcp_Политика.ЗагрузитьПравилаМаскирования("ExecuteQueryRegexRules.v1", "rules")', count=2),
+    dict(name="masking rules are saved by the administrator only: field rules",
+         old='ХранилищеОбщихНастроек.Сохранить("MCPToolkit", ИмяХранилищаПравилТочнойАнонимизации(), НаборПравил)',
+         new='mcp_Политика.СохранитьПравилаМаскирования("MCPToolkit", ИмяХранилищаПравилТочнойАнонимизации(), '
+             'НаборПравил)', count=1),
+    dict(name="masking rules are saved by the administrator only: regex rules",
+         old='ХранилищеОбщихНастроек.Сохранить("ExecuteQueryRegexRules.v1", "rules", ',
+         new='mcp_Политика.СохранитьПравилаМаскирования("ExecuteQueryRegexRules.v1", "rules", ', count=2),
     dict(name="sync attach installs a ZIP component when needed",
          regex=r'(?<![\w.])ПодключитьВнешнююКомпоненту\((\s*)"Обработка\.' + DP_NAME + r'\.Макет\.',
          new=r'mcp_Клиент.ПодключитьКомпонентуСинхронно(\1"Обработка.' + DP_NAME + '.Макет.', count=8),
@@ -557,6 +570,16 @@ def apply_patches(text, toolkit_rev):
     return header + text + read_text(os.path.join(OWN, "form_additions.bsl")), report
 
 
+def patch_default_regex_rules(data):
+    """Default regex rules know only Russian legal forms; add ТОО (Kazakhstan) and ОсОО (Kyrgyzstan)."""
+    bom = data.startswith(b"\xef\xbb\xbf")
+    text = data.decode("utf-8-sig")
+    old, new = "(ООО|ОАО|", "(ООО|ТОО|ОсОО|ОАО|"
+    if text.count(old) != 3:
+        sys.exit(f"default regex rules: expected 3 legal form groups, found {text.count(old)}")
+    return (b"\xef\xbb\xbf" if bom else b"") + text.replace(old, new).encode("utf-8")
+
+
 def binary_platform(data):
     """(os, arch) of a native component binary, from its header."""
     if data[:2] == b"MZ":
@@ -686,6 +709,8 @@ def main():
                             count=1)
         with open(os.path.join(source, "Templates", template, "Ext", "Template.bin"), "rb") as f:
             data = f.read()
+        if template == "НастройкиRegexПоУмолчанию":
+            data = patch_default_regex_rules(data)
         if template in COMPONENTS:
             data, platforms = component_bundle(template, data, args.components)
             bundles.append(f"  {template}: " + ", ".join(f"{o} {a}" for o, a in platforms))

@@ -1,0 +1,208 @@
+diff --git a/native_components/MCPHttpTransport/src/component.cpp b/native_components/MCPHttpTransport/src/component.cpp
+index f4671e5..b49f923 100644
+--- a/native_components/MCPHttpTransport/src/component.cpp
++++ b/native_components/MCPHttpTransport/src/component.cpp
+@@ -34,6 +34,7 @@ const wchar_t* MCPHttpTransportComponent::method_names_en_[] = {
+     L"CloseSSEStream",
+     L"GetRequestBody",
+     L"GetLocalAddresses",
++    L"Heartbeat",
+ };
+ 
+ const wchar_t* MCPHttpTransportComponent::method_names_ru_[] = {
+@@ -44,6 +45,7 @@ const wchar_t* MCPHttpTransportComponent::method_names_ru_[] = {
+     L"ЗакрытьSSEПоток",
+     L"ПолучитьТелоЗапроса",
+     L"ПолучитьЛокальныеАдреса",
++    L"Пульс",
+ };
+ 
+ // ============================================================================
+@@ -245,6 +247,7 @@ long MCPHttpTransportComponent::GetNParams(const long lMethodNum) {
+         case eMethodCloseSSEStream:   return 1;  // requestId
+         case eMethodGetRequestBody:   return 1;  // requestId
+         case eMethodGetLocalAddresses: return 0;
++        case eMethodHeartbeat:        return 1;  // timeoutSec (0 = no liveness check)
+         default: return 0;
+     }
+ }
+@@ -258,6 +261,11 @@ bool MCPHttpTransportComponent::GetParamDefValue(const long lMethodNum, const lo
+         // Default bind address preserves legacy Start(port) behavior
+         return SetWStringToVariant(pvarParamDefValue, L"0.0.0.0");
+     }
++    if (lMethodNum == eMethodHeartbeat && lParamNum == 0) {
++        TV_VT(pvarParamDefValue) = VTYPE_I4;
++        TV_I4(pvarParamDefValue) = -1;  // keep the current timeout
++        return true;
++    }
+     TV_VT(pvarParamDefValue) = VTYPE_EMPTY;
+     return false;
+ }
+@@ -374,6 +382,19 @@ bool MCPHttpTransportComponent::CallAsFunc(const long lMethodNum, tVariant* pvar
+             return SetWStringToVariant(pvarRetValue, wjson);
+         }
+ 
++        case eMethodHeartbeat: {
++            // Heartbeat(timeoutSec): 1C is alive; timeoutSec sets how long silence means "not responding"
++            int timeout = -1;
++            if (lSizeArray >= 1) {
++                if (TV_VT(&paParams[0]) == VTYPE_I4) timeout = TV_I4(&paParams[0]);
++                else if (TV_VT(&paParams[0]) == VTYPE_R8) timeout = static_cast<int>(TV_R8(&paParams[0]));
++            }
++            transport_.Heartbeat(timeout);
++            TV_VT(pvarRetValue) = VTYPE_BOOL;
++            TV_BOOL(pvarRetValue) = true;
++            return true;
++        }
++
+         default:
+             return false;
+     }
+diff --git a/native_components/MCPHttpTransport/src/component.h b/native_components/MCPHttpTransport/src/component.h
+index b3197ec..eb7df74 100644
+--- a/native_components/MCPHttpTransport/src/component.h
++++ b/native_components/MCPHttpTransport/src/component.h
+@@ -70,6 +70,7 @@ private:
+         eMethodCloseSSEStream,
+         eMethodGetRequestBody,
+         eMethodGetLocalAddresses,
++        eMethodHeartbeat,
+         eMethodLast
+     };
+ 
+diff --git a/native_components/MCPHttpTransport/src/http_transport.cpp b/native_components/MCPHttpTransport/src/http_transport.cpp
+index 21c0e5c..86f984b 100644
+--- a/native_components/MCPHttpTransport/src/http_transport.cpp
++++ b/native_components/MCPHttpTransport/src/http_transport.cpp
+@@ -206,11 +206,45 @@ std::string HttpTransport::GetLocalAddresses() {
+     return json;
+ }
+ 
++// ============================================================================
++// Liveness of the 1C side
++// ============================================================================
++
++static long long SteadyNowMs() {
++    return std::chrono::duration_cast<std::chrono::milliseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++void HttpTransport::Heartbeat(int timeout_sec) {
++    if (timeout_sec >= 0) heartbeat_timeout_sec_.store(timeout_sec);
++    last_heartbeat_ms_.store(SteadyNowMs());
++}
++
++int HttpTransport::GetSecondsSinceHeartbeat() const {
++    long long last = last_heartbeat_ms_.load();
++    if (last == 0) return -1;
++    return static_cast<int>((SteadyNowMs() - last) / 1000);
++}
++
++bool HttpTransport::RejectIfClientStale(httplib::Response& res) {
++    int timeout = heartbeat_timeout_sec_.load();
++    int age = GetSecondsSinceHeartbeat();
++    if (timeout <= 0 || age < 0 || age <= timeout) return false;
++    res.status = 503;
++    res.set_header("Retry-After", "5");
++    res.set_content("{\"status\":\"client_not_responding\",\"error\":\"1C client is busy or not responding, "
++                    "try again later\",\"seconds_since_heartbeat\":" + std::to_string(age) + "}",
++                    "application/json");
++    return true;
++}
++
+ // ============================================================================
+ // Route handlers
+ // ============================================================================
+ 
+ void HttpTransport::HandleMCPPost(const httplib::Request& req, httplib::Response& res) {
++    if (RejectIfClientStale(res)) return;
++
+     // Check concurrent request limit (MCP_POST counts toward limit)
+     if (store_.IsAtCapacity(max_concurrent_.load())) {
+         SendErrorResponse(res, 503, "Server is busy");
+@@ -239,6 +273,8 @@ void HttpTransport::HandleMCPPost(const httplib::Request& req, httplib::Response
+ }
+ 
+ void HttpTransport::HandleMCPGet(const httplib::Request& req, httplib::Response& res) {
++    if (RejectIfClientStale(res)) return;
++
+     // SSE_CONNECT: does NOT count toward active_count (per plan)
+     auto pending = CreatePendingRequest(req);
+     std::string event_json = BuildEventJson(pending);
+@@ -270,6 +306,8 @@ void HttpTransport::HandleLegacySSEMessage(const httplib::Request& req, httplib:
+         return;
+     }
+ 
++    if (RejectIfClientStale(res)) return;
++
+     // Load guard: reject if server is already at capacity with blocking requests
+     if (store_.IsAtCapacity(max_concurrent_.load())) {
+         SendErrorResponse(res, 429, "Too many concurrent requests");
+@@ -294,6 +332,9 @@ void HttpTransport::HandleLegacySSEMessage(const httplib::Request& req, httplib:
+ 
+ void HttpTransport::HandleRequest(const httplib::Request& req, httplib::Response& res,
+                                    const std::string& event_type) {
++    // Also /health: while 1C does not respond, it is answered here instead of waiting for 1C
++    if (RejectIfClientStale(res)) return;
++
+     // Check concurrent request limit
+     if (store_.IsAtCapacity(max_concurrent_.load())) {
+         SendErrorResponse(res, 503, "Server is busy");
+@@ -389,12 +430,18 @@ bool HttpTransport::WaitForResponse(std::shared_ptr<PendingRequest> req, httplib
+ // ============================================================================
+ 
+ bool HttpTransport::WaitForSSEDecision(std::shared_ptr<PendingRequest> req, httplib::Response& res) {
+-    // Wait indefinitely for 1C decision (no RequestTimeout for GET /mcp SSE)
++    // Wait for 1C decision. Without a limit a 1C client that never answers would hold an httplib thread
++    // forever; the decision is quick, so RequestTimeout is enough.
+     std::unique_lock<std::mutex> lock(req->state_mutex);
+ 
+-    req->cv.wait(lock, [&req]() {
++    bool decided = req->cv.wait_for(lock, std::chrono::seconds(request_timeout_sec_.load()), [&req]() {
+         return req->state != RequestState::PENDING;
+     });
++    if (!decided) {
++        req->state = RequestState::COMPLETED;
++        SendErrorResponse(res, 504, "Gateway Timeout");
++        return false;
++    }
+ 
+     if (req->state == RequestState::COMPLETED) {
+         if (req->sse_stream) {
+diff --git a/native_components/MCPHttpTransport/src/http_transport.h b/native_components/MCPHttpTransport/src/http_transport.h
+index d502236..0756c52 100644
+--- a/native_components/MCPHttpTransport/src/http_transport.h
++++ b/native_components/MCPHttpTransport/src/http_transport.h
+@@ -58,6 +58,13 @@ public:
+     int GetMaxConcurrentRequests() const { return max_concurrent_.load(); }
+     void SetMaxConcurrentRequests(int max) { max_concurrent_.store(max); }
+ 
++    // Liveness of the 1C side. 1C calls Heartbeat from an idle handler; while its main thread is blocked (a long
++    // server call, a hung client) no heartbeats come. When the last one is older than the heartbeat timeout
++    // (0 = check off, also before the first heartbeat), new requests get 503 at once instead of waiting
++    // RequestTimeout for a 1C client that cannot pick them up. Requests already passed to 1C are not cut.
++    void Heartbeat(int timeout_sec);
++    int GetSecondsSinceHeartbeat() const;
++
+ #ifdef MCPHTTPTRANSPORT_SMOKE_TEST
+     friend struct SmokeTest;
+ #endif
+@@ -121,6 +128,9 @@ private:
+     // Send error JSON response
+     static void SendErrorResponse(httplib::Response& res, int status, const std::string& error);
+ 
++    // Answer 503 if the 1C side stopped sending heartbeats; true means the request is already answered
++    bool RejectIfClientStale(httplib::Response& res);
++
+     std::unique_ptr<httplib::Server> server_;
+     std::thread server_thread_;
+     std::atomic<bool> running_{false};
+@@ -132,6 +142,8 @@ private:
+ 
+     std::atomic<int> request_timeout_sec_{180};
+     std::atomic<int> max_concurrent_{10};
++    std::atomic<int> heartbeat_timeout_sec_{0};
++    std::atomic<long long> last_heartbeat_ms_{0};
+ 
+     static constexpr size_t MAX_BODY_IN_EVENT = 64 * 1024;  // 64KB
+     static constexpr const char* SOURCE_NAME = "MCPHttpTransport";

@@ -21,6 +21,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
+      - name: Apply patches to the toolkit
+        shell: bash
+        run: for p in patches/*.patch; do git -C toolkit apply --whitespace=nowarn "../$p"; done
       - name: Build components (${{ matrix.arch }})
         shell: pwsh
         run: ./scripts/build_components.ps1 -Out components -Arch ${{ matrix.arch }}
@@ -47,6 +50,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
+      - name: Apply patches to the toolkit
+        run: for p in patches/*.patch; do git -C toolkit apply --whitespace=nowarn "../$p"; done
       - if: matrix.qemu
         uses: docker/setup-qemu-action@v3
         with:
@@ -55,6 +60,7 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/work" -w /work "${{ matrix.image }}" bash -c '
             set -e
+            yum install -y -q libuuid-devel
             /opt/python/cp311-cp311/bin/python -m pip install --quiet cmake
             export PATH=/opt/python/cp311-cp311/bin:$PATH
             bash scripts/build_components.sh components "${{ matrix.platform }}"'
@@ -69,6 +75,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
+      - name: Apply patches to the toolkit
+        run: for p in patches/*.patch; do git -C toolkit apply --whitespace=nowarn "../$p"; done
       - name: Build components (universal x86_64 + arm64)
         run: bash scripts/build_components.sh components macos-x86_64.dylib
       - uses: actions/upload-artifact@v4
