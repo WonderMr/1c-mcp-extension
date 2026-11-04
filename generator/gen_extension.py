@@ -78,7 +78,22 @@ COMMON_MODULES = [
 ]
 
 SETTINGS_FORM = "mcp_НастройкиMCP"
-SUBSYSTEM = "mcp_ИИАгенты"
+SUBSYSTEM = "mcp_MCP"
+
+# The «your access» label at the top of the server form (text: form_additions.bsl, mcp_НастроитьФормуПоРежиму)
+ACCESS_LABEL = (
+    '\t\t\t\t<LabelDecoration name="mcp_НадписьДоступ" id="9001">\n'
+    "\t\t\t\t\t<AutoMaxWidth>false</AutoMaxWidth>\n"
+    '\t\t\t\t\t<Title formatted="false">\n\t\t\t\t\t\t<v8:item>\n\t\t\t\t\t\t\t<v8:lang>ru</v8:lang>\n'
+    "\t\t\t\t\t\t\t<v8:content>Ваш доступ к MCP</v8:content>\n\t\t\t\t\t\t</v8:item>\n\t\t\t\t\t</Title>\n"
+    '\t\t\t\t\t<ContextMenu name="mcp_НадписьДоступКонтекстноеМеню" id="9002"/>\n'
+    '\t\t\t\t\t<ExtendedTooltip name="mcp_НадписьДоступРасширеннаяПодсказка" id="9003"/>\n'
+    "\t\t\t\t</LabelDecoration>\n")
+FORM_XML_PATCHES = [
+    dict(name="«your access» label on the server form",
+         old='\t\t\t\t<LabelDecoration name="ПустаяНадпись" id="21">',
+         new=ACCESS_LABEL + '\t\t\t\t<LabelDecoration name="ПустаяНадпись" id="21">', count=1),
+]
 
 # Policy fields of the admin form: attribute, title, kind. Names match mcp_Политика.ПолитикаПоУмолчанию.
 SETTINGS_FIELDS = [
@@ -204,7 +219,14 @@ PATCHES = [
          old="Если ЗапускатьСерверПриОткрытии = Истина И НЕ ЭтоЗапускПоПараметруЗапуска(ПараметрЗапуска) Тогда",
          new="Если (ЗапускатьСерверПриОткрытии = Истина ИЛИ mcp_ЗапуститьСерверПриОткрытии())"
              " И НЕ ЭтоЗапускПоПараметруЗапуска(ПараметрЗапуска) Тогда", count=1),
-    dict(name="no 'set up AI clients?' question when the policy does it",
+    dict(name="form by access mode: embedded server only for non-admins",
+         old="Процедура ПриИзмененииРежимаПодключения(Элемент)\n",
+         new="Процедура ПриИзмененииРежимаПодключения(Элемент)\n\tmcp_ЗакрепитьРежимПодключения();\n", count=1),
+    dict(name="form by access mode: «your access» block, admin settings hidden from users",
+         old="\tЕсли НЕ ПроксиРежим Тогда\n\t\tОбновитьСписокАдресов();\n\tКонецЕсли;\n\nКонецПроцедуры",
+         new="\tЕсли НЕ ПроксиРежим Тогда\n\t\tОбновитьСписокАдресов();\n\tКонецЕсли;\n\n"
+             "\tmcp_НастроитьФормуПоРежиму();\n\nКонецПроцедуры", count=1),
+    dict(name="never ask 'set up AI clients?'",
          old="ОбновитьСводкуИИКлиентов(НЕ ЗначениеЗаполнено(ПараметрЗапуска));",
          new="ОбновитьСводкуИИКлиентов(НЕ ЗначениеЗаполнено(ПараметрЗапуска) И mcp_ПредлагатьНастройкуИИКлиентов());",
          count=1),
@@ -416,11 +438,12 @@ def common_module_xml(name, title, flags):
 
 
 def subsystem_xml():
-    body = (f"\t\t<Properties>\n\t\t\t<Name>{SUBSYSTEM}</Name>\n" + synonym("ИИ-агенты (MCP)") +
+    body = (f"\t\t<Properties>\n\t\t\t<Name>{SUBSYSTEM}</Name>\n" + synonym("MCP") +
             "\t\t\t<Comment/>\n\t\t\t<IncludeHelpInContents>true</IncludeHelpInContents>\n"
             "\t\t\t<IncludeInCommandInterface>true</IncludeInCommandInterface>\n"
             "\t\t\t<UseOneCommand>false</UseOneCommand>\n"
-            "\t\t\t<Explanation>\n" + ru("MCP-сервер 1С для ИИ-агентов и его настройки", 4) + "\n\t\t\t</Explanation>\n"
+            "\t\t\t<Explanation>\n" + ru("MCP-сервер 1С для ИИ-агентов: ваш доступ по ролям, сервер, ИИ-клиенты; "
+                                         "администратору также настройки базы", 4) + "\n\t\t\t</Explanation>\n"
             "\t\t\t<Picture/>\n\t\t\t<Content>\n"
             f'\t\t\t\t<xr:Item xsi:type="xr:MDObjectRef">DataProcessor.{DP_NAME}</xr:Item>\n'
             f'\t\t\t\t<xr:Item xsi:type="xr:MDObjectRef">CommonForm.{SETTINGS_FORM}</xr:Item>\n'
@@ -642,13 +665,18 @@ def main():
         descriptor = re.sub(r'(<Form uuid=")[^"]+(")', rf'\g<1>{uid("dpform:" + form)}\2', descriptor, count=1)
         write(os.path.join(dp_dir, "Forms", form + ".xml"), descriptor)
         form_xml = rename_refs(read_text(os.path.join(source, "Forms", form, "Ext", "Form.xml")))
+        if form == "Форма":
+            for patch in FORM_XML_PATCHES:
+                form_xml, found = patch_text(form_xml, patch)
+                report.append(check_count(patch, found))
         write(os.path.join(dp_dir, "Forms", form, "Ext", "Form.xml"), form_xml)
         module = rename_refs(read_text(os.path.join(source, "Forms", form, "Ext", "Form", "Module.bsl")))
         for number, patch in enumerate(FORM_PATCHES):
             module, found = patch_text(module, patch)
             form_patch_counts[number] += found
         if form == "Форма":
-            module, report = apply_patches(module, rev)
+            module, main_report = apply_patches(module, rev)
+            report += main_report
         write(os.path.join(dp_dir, "Forms", form, "Ext", "Form", "Module.bsl"), normalize_dashes(module))
     report += [check_count(patch, found) for patch, found in zip(FORM_PATCHES, form_patch_counts)]
     bundles = []
