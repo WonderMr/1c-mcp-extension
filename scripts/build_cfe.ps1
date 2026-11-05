@@ -36,7 +36,8 @@ try {
     $common = @('/DisableStartupDialogs', '/DisableStartupMessages', '/Out', "`"$work\designer.log`"")
     Invoke-Designer (@('CREATEINFOBASE', "File=`"$work\ib`"") + @('/Out', "`"$work\designer.log`""))
     Invoke-Designer (@('DESIGNER', '/F', "`"$work\ib`"") + $common + @('/LoadConfigFromFiles', "`"$work\src`"", '-Extension', 'MCPToolkit'))
-    $target = [IO.Path]::GetFullPath($Out)
+    # Relative to the current PowerShell location: [IO.Path]::GetFullPath uses the process directory instead
+    $target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
     New-Item -ItemType Directory -Force (Split-Path -Parent $target) | Out-Null
     Invoke-Designer (@('DESIGNER', '/F', "`"$work\ib`"") + $common + @('/DumpCfg', "`"$target`"", '-Extension', 'MCPToolkit'))
     Get-Item $target | Select-Object FullName, Length
