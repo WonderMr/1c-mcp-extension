@@ -243,6 +243,23 @@ PATCHES = [
          old="ОбновитьСводкуИИКлиентов(НЕ ЗначениеЗаполнено(ПараметрЗапуска));",
          new="ОбновитьСводкуИИКлиентов(НЕ ЗначениеЗаполнено(ПараметрЗапуска) И mcp_ПредлагатьНастройкуИИКлиентов());",
          count=1),
+    # Claude Desktop, Cursor and Codex on Windows join the args of a stdio server without quoting, so the one arg
+    # "Authorization: Bearer <token>" reaches mcp-remote split into three and the header goes out empty (401).
+    # mcp-remote expands ${VAR} in header values from the server's env, where spaces are safe.
+    dict(name="Claude Desktop: bearer token through env, no spaces in mcp-remote args",
+         old="\t\tЕсли ЗначениеЗаполнено(Токен) Тогда\n"
+             "\t\t\tАргументы.Добавить(\"--header\");\n"
+             "\t\t\tАргументы.Добавить(\"Authorization: Bearer \" + Токен);\n"
+             "\t\tКонецЕсли;\n",
+         new="\t\tЕсли ЗначениеЗаполнено(Токен) Тогда\n"
+             "\t\t\t// Расширение MCPToolkit: аргумент без пробелов, клиенты Windows склеивают args без кавычек;\n"
+             "\t\t\t// mcp-remote подставляет ${AUTH_HEADER} из env сервера\n"
+             "\t\t\tАргументы.Добавить(\"--header\");\n"
+             "\t\t\tАргументы.Добавить(\"Authorization:${AUTH_HEADER}\");\n"
+             "\t\t\tОкружение = Новый Соответствие;\n"
+             "\t\t\tОкружение.Вставить(\"AUTH_HEADER\", \"Bearer \" + Токен);\n"
+             "\t\t\tЗапись.Вставить(\"env\", Окружение);\n"
+             "\t\tКонецЕсли;\n", count=1),
     dict(name="mandatory anonymization: on when settings load",
          old="\t\t// Ошибка чтения настроек — остаётся дефолт Истина\n\tКонецПопытки;\n",
          new="\t\t// Ошибка чтения настроек — остаётся дефолт Истина\n\tКонецПопытки;\n"
