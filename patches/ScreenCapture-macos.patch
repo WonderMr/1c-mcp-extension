@@ -1,0 +1,686 @@
+diff --git a/native_components/ScreenCapture/CMakeLists.txt b/native_components/ScreenCapture/CMakeLists.txt
+index fff8cc6..8328759 100644
+--- a/native_components/ScreenCapture/CMakeLists.txt
++++ b/native_components/ScreenCapture/CMakeLists.txt
+@@ -3,7 +3,9 @@ project(ScreenCapture LANGUAGES CXX C)
+ 
+ set(CMAKE_CXX_STANDARD 17)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
++if(MSVC)
++    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
++endif()
+ 
+ include(FetchContent)
+ 
+@@ -27,13 +29,29 @@ target_include_directories(ScreenCapture PRIVATE
+     ${miniz_SOURCE_DIR}
+ )
+ 
+-set_target_properties(ScreenCapture PROPERTIES
+-    PREFIX ""
+-    LINK_FLAGS "/DEF:${CMAKE_CURRENT_SOURCE_DIR}/src/ScreenCapture.def")
+-
+-target_compile_definitions(ScreenCapture PRIVATE
+-    _WINDOWS WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+-
+-target_compile_options(ScreenCapture PRIVATE /W3 /utf-8 /EHsc)
+-
+-target_link_libraries(ScreenCapture PRIVATE gdi32 user32)
++set_target_properties(ScreenCapture PROPERTIES PREFIX "")
++
++if(MSVC)
++    set_target_properties(ScreenCapture PROPERTIES
++        LINK_FLAGS "/DEF:${CMAKE_CURRENT_SOURCE_DIR}/src/ScreenCapture.def")
++
++    target_compile_definitions(ScreenCapture PRIVATE
++        _WINDOWS WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
++
++    target_compile_options(ScreenCapture PRIVATE /W3 /utf-8 /EHsc)
++
++    target_link_libraries(ScreenCapture PRIVATE gdi32 user32)
++elseif(APPLE)
++    # macOS: the window is captured with CoreGraphics, or with ScreenCaptureKit on macOS 14+ (src/capture_mac.mm).
++    # ScreenCaptureKit is linked weakly: the library still loads on macOS 10.15-12.2, where it does not exist.
++    enable_language(OBJCXX)
++    target_sources(ScreenCapture PRIVATE src/capture_mac.mm)
++    set_source_files_properties(src/capture_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
++    target_compile_options(ScreenCapture PRIVATE -Wall -Wextra -fexceptions)
++    target_link_options(ScreenCapture PRIVATE
++        "SHELL:-framework CoreFoundation"
++        "SHELL:-framework CoreGraphics"
++        "SHELL:-framework CoreText"
++        "SHELL:-framework Foundation"
++        "SHELL:-weak_framework ScreenCaptureKit")
++endif()
+diff --git a/native_components/ScreenCapture/src/capture_mac.mm b/native_components/ScreenCapture/src/capture_mac.mm
+new file mode 100644
+index 0000000..e47a7d9
+--- /dev/null
++++ b/native_components/ScreenCapture/src/capture_mac.mm
+@@ -0,0 +1,453 @@
++// Window capture on macOS for ScreenCaptureComponent::CaptureMainWindow (see mac_capture.h).
++//
++// The 1C client on Apple Silicon runs as x86_64 under Rosetta; everything here works the same in both slices.
++// Capture order:
++//   1. CGWindowListCreateImage of our own window: needs no Screen Recording permission for the process's own
++//      windows. It is obsoleted in the macOS 15 SDK, so it is resolved at runtime and skipped where it is gone;
++//      macOS 27 answers some calls with a gray placeholder instead of NULL, so a one-color image counts as none;
++//   2. ScreenCaptureKit (SCScreenshotManager, macOS 14+): needs the Screen Recording permission for the 1C client.
++// Drawing mirrors the GDI code of component.cpp: the same colors, font size formula, grid and label placement.
++
++#include "mac_capture.h"
++
++#import <CoreGraphics/CoreGraphics.h>
++#import <CoreText/CoreText.h>
++#import <Foundation/Foundation.h>
++#import <ScreenCaptureKit/ScreenCaptureKit.h>
++
++#include <dlfcn.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <cmath>
++#include <memory>
++
++#include "miniz.h"
++
++namespace screen_capture {
++namespace mac {
++namespace {
++
++constexpr int kHighlightRectsMax = 20;
++constexpr int kMinCellPx = 50;
++constexpr int64_t kCaptureTimeoutNs = 10 * static_cast<int64_t>(NSEC_PER_SEC);
++
++// Values of CGWindowListOption / CGWindowImageOption from CGWindow.h: newer SDKs mark the image options
++// unavailable together with CGWindowListCreateImage.
++constexpr uint32_t kListOptionIncludingWindow = 1u << 3;
++constexpr uint32_t kImageBoundsIgnoreFraming = 1u << 0;
++constexpr uint32_t kImageNominalResolution = 1u << 4;
++using CreateImageFn = CGImageRef (*)(CGRect, uint32_t, uint32_t, uint32_t);
++
++CreateImageFn LegacyCreateImage() {
++    static const CreateImageFn fn =
++        reinterpret_cast<CreateImageFn>(dlsym(RTLD_DEFAULT, "CGWindowListCreateImage"));
++    return fn;
++}
++
++struct Window {
++    CGWindowID id = 0;
++    CGRect bounds = CGRectZero;  // screen points, origin at the top-left of the main display
++};
++
++struct HighlightRect {
++    int x, y, w, h;
++};
++
++template <typename T>
++bool DictNumber(CFDictionaryRef dict, CFStringRef key, CFNumberType type, T& out) {
++    auto value = static_cast<CFNumberRef>(CFDictionaryGetValue(dict, key));
++    return value && CFGetTypeID(value) == CFNumberGetTypeID() && CFNumberGetValue(value, type, &out);
++}
++
++// Main window of this process: the largest on-screen window of the normal layer. On Windows the component takes
++// the root owner of the foreground window, which is the main window as well.
++bool FindMainWindow(Window& found) {
++    CFArrayRef list = CGWindowListCopyWindowInfo(
++        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
++    if (!list) return false;
++    const int64_t pid = getpid();
++    double bestArea = 0;
++    for (CFIndex i = 0, n = CFArrayGetCount(list); i < n; ++i) {
++        auto info = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(list, i));
++        int64_t owner = 0, layer = -1, number = 0;
++        double alpha = 0;
++        if (!DictNumber(info, kCGWindowOwnerPID, kCFNumberSInt64Type, owner) || owner != pid) continue;
++        if (!DictNumber(info, kCGWindowLayer, kCFNumberSInt64Type, layer) || layer != 0) continue;
++        if (DictNumber(info, kCGWindowAlpha, kCFNumberDoubleType, alpha) && alpha <= 0) continue;
++        if (!DictNumber(info, kCGWindowNumber, kCFNumberSInt64Type, number)) continue;
++        auto boundsDict = static_cast<CFDictionaryRef>(CFDictionaryGetValue(info, kCGWindowBounds));
++        CGRect bounds;
++        if (!boundsDict || !CGRectMakeWithDictionaryRepresentation(boundsDict, &bounds)) continue;
++        const double area = bounds.size.width * bounds.size.height;
++        if (area > bestArea) {
++            bestArea = area;
++            found.id = static_cast<CGWindowID>(number);
++            found.bounds = bounds;
++        }
++    }
++    CFRelease(list);
++    return found.id != 0;
++}
++
++std::string Describe(NSError* error) {
++    if (!error) return "unknown error";
++    const char* text = error.localizedDescription.UTF8String;
++    return text ? text : "unknown error";
++}
++
++// Shared with the completion handlers: they may run after a timeout, when the caller has already returned.
++struct CaptureState {
++    dispatch_semaphore_t done = dispatch_semaphore_create(0);
++    CGImageRef image = nullptr;
++    std::string error;
++    ~CaptureState() {
++        if (image) CGImageRelease(image);
++    }
++};
++
++API_AVAILABLE(macos(14.0))
++CGImageRef CaptureWithScreenCaptureKit(const Window& window, std::string& error) {
++    auto state = std::make_shared<CaptureState>();
++    const CGWindowID windowID = window.id;
++    const size_t width = static_cast<size_t>(std::max(1.0, std::round(window.bounds.size.width)));
++    const size_t height = static_cast<size_t>(std::max(1.0, std::round(window.bounds.size.height)));
++    [SCShareableContent getShareableContentExcludingDesktopWindows:YES
++                                               onScreenWindowsOnly:YES
++                                                 completionHandler:^(SCShareableContent* content,
++                                                                     NSError* contentError) {
++        SCWindow* target = nil;
++        for (SCWindow* candidate in content.windows) {
++            if (candidate.windowID == windowID) {
++                target = candidate;
++                break;
++            }
++        }
++        if (!target) {
++            state->error = contentError ? Describe(contentError) : "the window is not in the shareable content";
++            dispatch_semaphore_signal(state->done);
++            return;
++        }
++        SCContentFilter* filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
++        SCStreamConfiguration* config = [[SCStreamConfiguration alloc] init];
++        config.width = width;  // window size in points: a 1x image, as CGWindowListCreateImage gives
++        config.height = height;
++        config.showsCursor = NO;
++        config.ignoreShadowsSingleWindow = YES;
++        [SCScreenshotManager captureImageWithFilter:filter
++                                      configuration:config
++                                  completionHandler:^(CGImageRef image, NSError* shotError) {
++            if (image) {
++                state->image = CGImageRetain(image);
++            } else {
++                state->error = Describe(shotError);
++            }
++            dispatch_semaphore_signal(state->done);
++        }];
++    }];
++    if (dispatch_semaphore_wait(state->done, dispatch_time(DISPATCH_TIME_NOW, kCaptureTimeoutNs)) != 0) {
++        error = "no answer in 10 s";
++        return nullptr;
++    }
++    if (!state->image) {
++        error = state->error;
++        return nullptr;
++    }
++    CGImageRef image = state->image;
++    state->image = nullptr;
++    return image;
++}
++
++// A placeholder rather than a window: every pixel of the image reduced to 32x32 has the same color. A real 1C
++// window never does (title, borders, text).
++bool IsOneColor(CGImageRef image) {
++    constexpr int kSide = 32;
++    std::vector<uint32_t> pixels(kSide * kSide);
++    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++    CGContextRef ctx = CGBitmapContextCreate(pixels.data(), kSide, kSide, 8, kSide * 4, srgb,
++                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
++    CGColorSpaceRelease(srgb);
++    if (!ctx) return false;
++    CGContextDrawImage(ctx, CGRectMake(0, 0, kSide, kSide), image);
++    CGContextRelease(ctx);
++    return std::all_of(pixels.begin(), pixels.end(), [&](uint32_t p) { return p == pixels[0]; });
++}
++
++CGImageRef CaptureWindowImage(const Window& window, std::string& error) {
++    if (CreateImageFn create = LegacyCreateImage()) {
++        CGImageRef image = create(CGRectNull, kListOptionIncludingWindow, window.id,
++                                  kImageBoundsIgnoreFraming | kImageNominalResolution);
++        if (image && CGImageGetWidth(image) > 0 && CGImageGetHeight(image) > 0 && !IsOneColor(image)) return image;
++        if (image) CGImageRelease(image);
++    }
++    if (@available(macOS 14.0, *)) {
++        std::string reason;
++        CGImageRef image = CaptureWithScreenCaptureKit(window, reason);
++        if (!image) {
++            error = "ScreenCaptureKit: " + reason + ". Allow screen recording for the 1C client: System Settings > "
++                    "Privacy & Security > Screen & System Audio Recording, then restart 1C";
++        }
++        return image;
++    }
++    error = "CGWindowListCreateImage returned no image of the 1C window";
++    return nullptr;
++}
++
++// "x,y,w,h;x,y,w,h" as the Windows code parses it: up to 20 non-overlapping rectangles, strict integers.
++bool ParseHighlightRects(const std::string& text, std::vector<HighlightRect>& rects) {
++    if (text.empty()) return true;
++    std::vector<std::string> segments(1);
++    for (char c : text) {
++        if (c == ';') segments.emplace_back();
++        else segments.back() += c;
++    }
++    if (static_cast<int>(segments.size()) > kHighlightRectsMax) return false;
++    for (const auto& segment : segments) {
++        std::vector<std::string> tokens(1);
++        for (char c : segment) {
++            if (c == ',') tokens.emplace_back();
++            else tokens.back() += c;
++        }
++        if (tokens.size() != 4) return false;
++        int values[4];
++        for (int i = 0; i < 4; ++i) {
++            size_t used = 0;
++            try {
++                values[i] = std::stoi(tokens[i], &used);
++            } catch (...) {
++                return false;
++            }
++            if (used != tokens[i].size()) return false;
++        }
++        HighlightRect r{values[0], values[1], values[2], values[3]};
++        if (r.x < 0 || r.y < 0 || r.w <= 0 || r.h <= 0 || r.x > 32767 || r.y > 32767 || r.w > 32767 ||
++            r.h > 32767) {
++            return false;
++        }
++        rects.push_back(r);
++    }
++    for (size_t i = 0; i < rects.size(); ++i) {
++        for (size_t j = i + 1; j < rects.size(); ++j) {
++            const auto& a = rects[i];
++            const auto& b = rects[j];
++            if (!(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y)) return false;
++        }
++    }
++    return true;
++}
++
++int FontSize(int sw, int sh) {
++    const int side = std::max(sw, sh);
++    return std::max(8, 11 + 11 * (side - 1000) / 2000);
++}
++
++// One line of label text: yellow on an opaque black box, as TextOutA with OPAQUE background mode.
++class Label {
++public:
++    Label(CTFontRef font, const std::string& text) {
++        CFStringRef string = CFStringCreateWithCString(nullptr, text.c_str(), kCFStringEncodingUTF8);
++        CGColorRef color = CGColorCreateSRGB(1.0, 1.0, 100.0 / 255.0, 1.0);
++        const void* keys[] = {kCTFontAttributeName, kCTForegroundColorAttributeName};
++        const void* values[] = {font, color};
++        CFDictionaryRef attributes = CFDictionaryCreate(nullptr, keys, values, 2, &kCFTypeDictionaryKeyCallBacks,
++                                                        &kCFTypeDictionaryValueCallBacks);
++        CFAttributedStringRef attributed = CFAttributedStringCreate(nullptr, string, attributes);
++        line_ = CTLineCreateWithAttributedString(attributed);
++        CGFloat ascent = 0, descent = 0, leading = 0;
++        width_ = std::ceil(CTLineGetTypographicBounds(line_, &ascent, &descent, &leading));
++        ascent_ = ascent;
++        height_ = std::ceil(ascent + descent);
++        CFRelease(attributed);
++        CFRelease(attributes);
++        CGColorRelease(color);
++        CFRelease(string);
++    }
++    ~Label() {
++        if (line_) CFRelease(line_);
++    }
++    Label(const Label&) = delete;
++    Label& operator=(const Label&) = delete;
++
++    int Width() const { return static_cast<int>(width_); }
++    int Height() const { return static_cast<int>(height_); }
++
++    // (x, y): top-left corner in the flipped (y down) context
++    void Draw(CGContextRef ctx, double x, double y) const {
++        CGContextSetRGBFillColor(ctx, 0, 0, 0, 1);
++        CGContextFillRect(ctx, CGRectMake(x, y, width_, height_));
++        CGContextSaveGState(ctx);
++        CGContextSetTextMatrix(ctx, CGAffineTransformMakeScale(1, -1));  // upright glyphs in the flipped context
++        CGContextSetTextPosition(ctx, x, y + ascent_);
++        CTLineDraw(line_, ctx);
++        CGContextRestoreGState(ctx);
++    }
++
++private:
++    CTLineRef line_ = nullptr;
++    double width_ = 0;
++    double height_ = 0;
++    double ascent_ = 0;
++};
++
++// Grid lines, coordinate labels and intersection dots, as DrawGrid in component.cpp. sw, sh: image size;
++// origW, origH: captured area size in points (labels show original coordinates).
++void DrawGrid(CGContextRef ctx, CTFontRef font, int sw, int sh, int origW, int origH, int cols, int rows,
++              int offsetX, int offsetY) {
++    CGContextSetShouldAntialias(ctx, false);
++    CGContextSetRGBFillColor(ctx, 1.0, 80.0 / 255.0, 80.0 / 255.0, 1.0);
++    for (int i = 1; i < cols; ++i) CGContextFillRect(ctx, CGRectMake(sw * i / cols, 0, 1, sh));
++    for (int i = 1; i < rows; ++i) CGContextFillRect(ctx, CGRectMake(0, sh * i / rows, sw, 1));
++    CGContextSetShouldAntialias(ctx, true);
++    for (int i = 1; i < cols; ++i) {
++        Label(font, std::to_string(offsetX + origW * i / cols)).Draw(ctx, sw * i / cols + 2, 2);
++    }
++    for (int i = 1; i < rows; ++i) {
++        Label(font, std::to_string(offsetY + origH * i / rows)).Draw(ctx, 2, sh * i / rows + 2);
++    }
++    CGContextSetRGBFillColor(ctx, 1.0, 80.0 / 255.0, 80.0 / 255.0, 1.0);
++    for (int i = 1; i < cols; ++i) {
++        for (int j = 1; j < rows; ++j) {
++            CGContextFillEllipseInRect(ctx, CGRectMake(sw * i / cols - 3, sh * j / rows - 3, 7, 7));
++        }
++    }
++}
++
++// Blue 3 px frame with its number, as DrawHighlightRect in component.cpp. False: outside the captured area.
++bool DrawHighlightRect(CGContextRef ctx, CTFontRef font, int sw, int sh, int origW, int origH,
++                       const HighlightRect& r, int number, int offsetX, int offsetY) {
++    const int relX = r.x - offsetX;
++    const int relY = r.y - offsetY;
++    if (relX < 0 || relY < 0 || relX + r.w > origW || relY + r.h > origH) return false;
++    const int rx = relX * sw / origW;
++    const int ry = relY * sh / origH;
++    const int rw = std::max(1, (relX + r.w) * sw / origW - rx);
++    const int rh = std::max(1, (relY + r.h) * sh / origH - ry);
++    CGContextSetRGBStrokeColor(ctx, 0, 120.0 / 255.0, 1.0, 1.0);
++    CGContextSetLineWidth(ctx, 3);
++    CGContextStrokeRect(ctx, CGRectMake(rx, ry, rw, rh));
++    Label label(font, std::to_string(number));
++    int tx = std::max(0, rx + rw - label.Width() - 2);
++    int ty = ry >= label.Height() + 4 ? ry - label.Height() - 2 : ry + 2;
++    ty = std::max(0, std::min(ty, sh - label.Height()));
++    label.Draw(ctx, tx, ty);
++    return true;
++}
++
++}  // namespace
++
++bool CaptureMainWindow(int scale, bool showGrid, int regionX, int regionY, int regionW, int regionH,
++                       const std::string& highlightRects, Shot& shot, std::string& error) {
++    shot = Shot();
++    Window window;
++    if (!FindMainWindow(window)) return true;  // no window on screen yet: empty answer, BSL retries
++    int w = static_cast<int>(std::lround(window.bounds.size.width));
++    int h = static_cast<int>(std::lround(window.bounds.size.height));
++    if (w <= 0 || h <= 0) {
++        shot.code = "RETRY:wh0";
++        return true;
++    }
++    int left = static_cast<int>(std::lround(window.bounds.origin.x));
++    int top = static_cast<int>(std::lround(window.bounds.origin.y));
++
++    const bool crop = regionX >= 0 && regionY >= 0 && regionW > 0 && regionH > 0;
++    if (crop && (static_cast<int64_t>(regionX) + regionW > w || static_cast<int64_t>(regionY) + regionH > h)) {
++        shot.code = "ERROR:region_oob";
++        return true;
++    }
++    std::vector<HighlightRect> rects;
++    if (!ParseHighlightRects(highlightRects, rects)) {
++        shot.code = "ERROR:highlight_fmt";
++        return true;
++    }
++
++    CGImageRef image = CaptureWindowImage(window, error);
++    if (!image) return false;
++    int offsetX = 0;
++    int offsetY = 0;
++    if (crop) {
++        // The image may come in pixels (Retina) rather than points
++        const double px = static_cast<double>(CGImageGetWidth(image)) / w;
++        const double py = static_cast<double>(CGImageGetHeight(image)) / h;
++        CGImageRef cropped =
++            CGImageCreateWithImageInRect(image, CGRectMake(regionX * px, regionY * py, regionW * px, regionH * py));
++        CGImageRelease(image);
++        if (!cropped) {
++            error = "CGImageCreateWithImageInRect failed";
++            return false;
++        }
++        image = cropped;
++        offsetX = regionX;
++        offsetY = regionY;
++        left += regionX;
++        top += regionY;
++        w = regionW;
++        h = regionH;
++    }
++    const int sw = scale == 100 ? w : std::max(1, w * scale / 100);
++    const int sh = scale == 100 ? h : std::max(1, h * scale / 100);
++
++    // RGBA, rows top to bottom: the layout miniz expects
++    std::vector<uint8_t> pixels(static_cast<size_t>(sw) * static_cast<size_t>(sh) * 4);
++    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++    CGContextRef ctx = CGBitmapContextCreate(pixels.data(), sw, sh, 8, static_cast<size_t>(sw) * 4, srgb,
++                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
++    CGColorSpaceRelease(srgb);
++    if (!ctx) {
++        CGImageRelease(image);
++        error = "CGBitmapContextCreate failed";
++        return false;
++    }
++    CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
++    CGContextFillRect(ctx, CGRectMake(0, 0, sw, sh));
++    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
++    CGContextDrawImage(ctx, CGRectMake(0, 0, sw, sh), image);
++    CGImageRelease(image);
++    // From here on y grows downwards, as in GDI: overlays use the coordinates of the Windows code
++    CGContextTranslateCTM(ctx, 0, sh);
++    CGContextScaleCTM(ctx, 1, -1);
++
++    CTFontRef font = CTFontCreateWithName(CFSTR("Arial"), FontSize(sw, sh), nullptr);
++    const int gridCols = std::min(10, sw / kMinCellPx);
++    const int gridRows = std::min(10, sh / kMinCellPx);
++    if (showGrid) {
++        if (gridCols > 0 || gridRows > 0) DrawGrid(ctx, font, sw, sh, w, h, gridCols, gridRows, offsetX, offsetY);
++        for (int i = 1; i < gridCols; ++i) {
++            if (i > 1) shot.gridX += ",";
++            shot.gridX += std::to_string(offsetX + w * i / gridCols);
++        }
++        for (int i = 1; i < gridRows; ++i) {
++            if (i > 1) shot.gridY += ",";
++            shot.gridY += std::to_string(offsetY + h * i / gridRows);
++        }
++    }
++    for (size_t i = 0; i < rects.size(); ++i) {
++        if (!DrawHighlightRect(ctx, font, sw, sh, w, h, rects[i], static_cast<int>(i) + 1, offsetX, offsetY)) {
++            CFRelease(font);
++            CGContextRelease(ctx);
++            shot = Shot();
++            shot.code = "ERROR:highlight_oob:" + std::to_string(i + 1);
++            return true;
++        }
++    }
++    CFRelease(font);
++    CGContextFlush(ctx);
++    CGContextRelease(ctx);
++
++    for (size_t i = 3; i < pixels.size(); i += 4) pixels[i] = 0xFF;
++    size_t pngLength = 0;
++    void* png = tdefl_write_image_to_png_file_in_memory(pixels.data(), sw, sh, 4, &pngLength);
++    if (!png) {
++        error = "PNG encoding failed";
++        return false;
++    }
++    shot.png.assign(static_cast<uint8_t*>(png), static_cast<uint8_t*>(png) + pngLength);
++    mz_free(png);
++    shot.left = left;
++    shot.top = top;
++    shot.width = w;
++    shot.height = h;
++    return true;
++}
++
++}  // namespace mac
++}  // namespace screen_capture
+diff --git a/native_components/ScreenCapture/src/component.cpp b/native_components/ScreenCapture/src/component.cpp
+index 836fff8..a61aa95 100644
+--- a/native_components/ScreenCapture/src/component.cpp
++++ b/native_components/ScreenCapture/src/component.cpp
+@@ -2,10 +2,13 @@
+ 
+ #include <algorithm>
+ #include <cstring>
++#include <cwctype>
+ #include <vector>
+ 
+ #ifdef _WINDOWS
+ #include <windows.h>
++#elif defined(__APPLE__)
++#include "mac_capture.h"
+ #endif
+ 
+ // miniz for PNG encoding
+@@ -13,7 +16,17 @@
+ 
+ namespace screen_capture {
+ 
++#ifdef _WINDOWS
+ static constexpr int kHighlightRectsMax = 20;
++#endif
++
++// WCHAR_T is wchar_t on Windows and a 16-bit code unit elsewhere (types.h); len = -1: up to the terminating zero
++static std::wstring FromWcharT(const WCHAR_T* s, size_t len = static_cast<size_t>(-1)) {
++    std::wstring out;
++    if (!s) return out;
++    for (size_t i = 0; i < len && s[i]; ++i) out += static_cast<wchar_t>(s[i]);
++    return out;
++}
+ 
+ // ============================================================================
+ //  Name tables
+@@ -61,7 +74,7 @@ bool ScreenCaptureComponent::RegisterExtensionAs(WCHAR_T** wsExtensionName) {
+ long ScreenCaptureComponent::GetNMethods() { return eMethodLast; }
+ 
+ long ScreenCaptureComponent::FindMethod(const WCHAR_T* wsMethodName) {
+-    std::wstring name(wsMethodName);
++    std::wstring name = FromWcharT(wsMethodName);
+     auto lower = [](std::wstring s) {
+         std::transform(s.begin(), s.end(), s.begin(), ::towlower);
+         return s;
+@@ -705,19 +718,61 @@ bool ScreenCaptureComponent::DrawHighlightRect(HDC hdc, int sw, int sh, int orig
+     return true;
+ }
+ 
+-#else // non-Windows stub
++#elif defined(__APPLE__)
++
++// The capture itself is in capture_mac.mm (Apple SDK headers do not mix with the Native API ones); the answer
++// string is the same as on Windows.
++bool ScreenCaptureComponent::CaptureMainWindow(int scale, bool showGrid, std::string& outB64,
++                                                int regionX, int regionY,
++                                                int regionW, int regionH,
++                                                const std::string& highlightRects) {
++    outB64.clear();
++    mac::Shot shot;
++    std::string error;
++    if (!mac::CaptureMainWindow(scale, showGrid, regionX, regionY, regionW, regionH, highlightRects, shot, error)) {
++        ReportError(Utf8ToWstr(error));
++        return false;
++    }
++    if (!shot.code.empty() || shot.png.empty()) {
++        outB64 = shot.code;  // "" (no window) → BSL retries; RETRY:/ERROR: codes as on Windows
++        return true;
++    }
++    outB64 = std::to_string(shot.left)  + "|"
++           + std::to_string(shot.top)   + "|"
++           + std::to_string(shot.width) + "|"
++           + std::to_string(shot.height);
++    if (showGrid) {
++        outB64 += "|" + shot.gridX + "|" + shot.gridY;
++    }
++    outB64 += "|" + Base64Encode(shot.png);
++    return true;
++}
++
++#else // other platforms: no capture
+ 
+ bool ScreenCaptureComponent::CaptureMainWindow(int /*scale*/, bool /*showGrid*/, std::string& outB64,
+                                                 int /*regionX*/, int /*regionY*/,
+                                                 int /*regionW*/, int /*regionH*/,
+                                                 const std::string& /*highlightRects*/) {
+     outB64.clear();
+-    addin_base_->AddError(1, L"ScreenCapture", L"Not supported on this platform", 0);
++    ReportError(L"Not supported on this platform");
+     return false;
+ }
+ 
+ #endif // _WINDOWS
+ 
++void ScreenCaptureComponent::ReportError(const std::wstring& text) {
++    if (!addin_base_) return;
++    auto toWcharT = [](const std::wstring& s) {
++        std::vector<WCHAR_T> out(s.begin(), s.end());
++        out.push_back(0);
++        return out;
++    };
++    std::vector<WCHAR_T> source = toWcharT(L"ScreenCapture");
++    std::vector<WCHAR_T> descr  = toWcharT(text);
++    addin_base_->AddError(1, source.data(), descr.data(), 0);
++}
++
+ // ============================================================================
+ //  Helpers: 1C variant
+ // ============================================================================
+@@ -774,7 +829,7 @@ int ScreenCaptureComponent::GetIntFromVariant(const tVariant* var, int default_v
+     if (TV_VT(var) == VTYPE_R8)  return static_cast<int>(var->dblVal);
+     if (TV_VT(var) == VTYPE_PWSTR && var->pwstrVal && var->wstrLen > 0) {
+         try {
+-            return std::stoi(std::wstring(var->pwstrVal, var->wstrLen));
++            return std::stoi(FromWcharT(var->pwstrVal, var->wstrLen));
+         } catch (...) {}
+     }
+     return default_val;
+diff --git a/native_components/ScreenCapture/src/component.h b/native_components/ScreenCapture/src/component.h
+index 2e8d034..11c2bda 100644
+--- a/native_components/ScreenCapture/src/component.h
++++ b/native_components/ScreenCapture/src/component.h
+@@ -79,6 +79,9 @@ private:
+                            int offsetX, int offsetY);
+ #endif
+ 
++    // AddError with text in any platform's WCHAR_T (wchar_t literals do not fit it outside Windows)
++    void ReportError(const std::wstring& text);
++
+     // 1C string/variant helpers
+     bool SetStringToVariant(tVariant* var, const std::string& utf8);
+     std::string GetStringFromVariant(const tVariant* var);
+diff --git a/native_components/ScreenCapture/src/mac_capture.h b/native_components/ScreenCapture/src/mac_capture.h
+new file mode 100644
+index 0000000..d225b63
+--- /dev/null
++++ b/native_components/ScreenCapture/src/mac_capture.h
+@@ -0,0 +1,34 @@
++#pragma once
++
++// Window capture on macOS (capture_mac.mm). Plain C++ on purpose: the Native API headers define Windows-style
++// macros (near, far, BOOL) that break the Apple SDK headers, so the two never meet in one translation unit.
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace screen_capture {
++namespace mac {
++
++struct Shot {
++    // "" with png filled: captured; "" with png empty: no window of this process on screen (BSL retries);
++    // otherwise the answer code of the Windows implementation: RETRY:wh0, ERROR:region_oob, ERROR:highlight_fmt,
++    // ERROR:highlight_oob:<n>
++    std::string code;
++    int left = 0;    // captured area in screen points: top-left corner and size (as the client area on Windows)
++    int top = 0;
++    int width = 0;
++    int height = 0;
++    std::string gridX;  // comma-separated coordinates of the drawn grid lines (show_grid)
++    std::string gridY;
++    std::vector<uint8_t> png;
++};
++
++// Captures the main window of the current process: crop to the region, scale, grid and highlight rectangles as
++// the Windows code does. Returns false with error filled when the window cannot be captured at all (no Screen
++// Recording permission, CoreGraphics failure).
++bool CaptureMainWindow(int scale, bool showGrid, int regionX, int regionY, int regionW, int regionH,
++                       const std::string& highlightRects, Shot& shot, std::string& error);
++
++}  // namespace mac
++}  // namespace screen_capture

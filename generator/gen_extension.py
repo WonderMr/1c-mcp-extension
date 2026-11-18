@@ -26,7 +26,9 @@ TaxiEnableVersion8_2: Designer then offers to fix the language when the .cfe is 
 --components: native binaries, <dir>/<Component>/<platform file>, platform file one of
 windows-i386.dll, windows-x86_64.dll, linux-i386.so, linux-x86_64.so, linux-ARM64.so, macos-x86_64.dylib
 (macOS: universal x86_64+arm64 dylib; the 1C client on Apple Silicon is x86_64 under Rosetta). The CI workflow
-builds all of them. Without --components only the Windows binaries from the toolkit templates go into the bundles.
+builds all of them; ScreenCapture exists for Windows and macOS only (COMPONENT_OSES). Without --components only
+the Windows binaries from the toolkit templates go into the bundles. The platforms of every bundle also go into
+mcp_Клиент.ПлатформыКомпонент: the client does not install a component that has no build for it.
 """
 import argparse
 import datetime
@@ -123,10 +125,11 @@ SETTINGS_FIELDS = [
     ("ДополнительныеИнструкции", "Дополнительные инструкции для агентов", "text"),
 ]
 
-# Native components of the toolkit (templates of the processing); ScreenCapture exists only for Windows.
+# Native components of the toolkit (templates of the processing). COMPONENT_OSES: components built only for some
+# OSes (ScreenCapture captures a window with WinAPI or macOS CoreGraphics/ScreenCaptureKit; there is no Linux one).
 COMPONENTS = ["MCPHttpTransport", "ToonConverter", "QueryLineageAnalyzer", "RegexHelper", "SyntaxHelpReader",
               "ScreenCapture"]
-WINDOWS_ONLY = {"ScreenCapture"}
+COMPONENT_OSES = {"ScreenCapture": {"Windows", "MacOS"}}
 PLATFORM_FILES = {
     "windows-i386.dll": ("Windows", "i386"),
     "windows-x86_64.dll": ("Windows", "x86_64"),
@@ -135,6 +138,16 @@ PLATFORM_FILES = {
     "linux-ARM64.so": ("Linux", "ARM64"),
     "macos-x86_64.dylib": ("MacOS", "x86_64"),
 }
+# The same platforms as values of the 1C system enumeration ТипПлатформы (mcp_Клиент.ПлатформыКомпонент)
+PLATFORM_TYPES = {
+    ("Windows", "i386"): "Windows_x86",
+    ("Windows", "x86_64"): "Windows_x86_64",
+    ("Linux", "i386"): "Linux_x86",
+    ("Linux", "x86_64"): "Linux_x86_64",
+    ("Linux", "ARM64"): "Linux_ARM64",
+    ("MacOS", "x86_64"): "MacOS_x86_64",
+}
+PLATFORMS_MARKER = "    // @ПлатформыКомпонент\n"
 
 # Text patches of the main form module (line endings normalized to \n). count: expected number of matches.
 PATCHES = [
@@ -693,6 +706,20 @@ def component_bundle(name, template_bin, components_dir):
     return buffer.getvalue(), sorted(entries)
 
 
+def with_component_platforms(module, component_platforms):
+    """mcp_Клиент with ПлатформыКомпонент filled in: per template, the ТипПлатформы values it has a build for."""
+    if module.count(PLATFORMS_MARKER) != 1:
+        sys.exit(f"mcp_Клиент: expected one line {PLATFORMS_MARKER.strip()!r}")
+    lines = []
+    for template, platforms in sorted(component_platforms.items()):
+        unknown = [p for p in platforms if p not in PLATFORM_TYPES]
+        if unknown:
+            sys.exit(f"{template}: no ТипПлатформы value for {unknown}")
+        names = ",".join(PLATFORM_TYPES[p] for p in platforms)
+        lines.append(f'    Платформы.Вставить("{template}", "{names}");\n')
+    return module.replace(PLATFORMS_MARKER, "".join(lines))
+
+
 def toolkit_revision(toolkit):
     try:
         rev = subprocess.run(["git", "-C", toolkit, "describe", "--always", "--dirty"], capture_output=True,
@@ -768,6 +795,7 @@ def main():
         write(os.path.join(dp_dir, "Forms", form, "Ext", "Form", "Module.bsl"), normalize_dashes(module))
     report += [check_count(patch, found) for patch, found in zip(FORM_PATCHES, form_patch_counts)]
     bundles = []
+    component_platforms = {}
     for template in templates:
         descriptor = read_text(os.path.join(source, "Templates", template + ".xml"))
         descriptor = re.sub(r'(<Template uuid=")[^"]+(")', rf'\g<1>{uid("dptemplate:" + template)}\2', descriptor,
@@ -779,9 +807,14 @@ def main():
         if template in COMPONENTS:
             data, platforms = component_bundle(template, data, args.components)
             bundles.append(f"  {template}: " + ", ".join(f"{o} {a}" for o, a in platforms))
-            if template not in WINDOWS_ONLY and len(platforms) < args.require_platforms:
-                sys.exit(f"{template}: {len(platforms)} platforms, required {args.require_platforms}")
-            descriptor = descriptor.replace("</Comment>", " (ZIP с MANIFEST.XML, все платформы)</Comment>", 1)
+            component_platforms[template] = platforms
+            oses = COMPONENT_OSES.get(template)
+            expected = sum(1 for os_name, _ in PLATFORM_FILES.values() if oses is None or os_name in oses)
+            required = min(args.require_platforms, expected)
+            if len(platforms) < required:
+                sys.exit(f"{template}: {len(platforms)} platforms, required {required}")
+            platforms_text = "все платформы" if oses is None else ", ".join(sorted(oses))
+            descriptor = descriptor.replace("</Comment>", f" (ZIP с MANIFEST.XML, {platforms_text})</Comment>", 1)
         write(os.path.join(dp_dir, "Templates", template + ".xml"), descriptor)
         write(os.path.join(dp_dir, "Templates", template, "Ext", "Template.bin"), data)
     write(os.path.join(dp_dir, "Ext", "ObjectModule.bsl"),
@@ -801,8 +834,10 @@ def main():
         write(os.path.join(out, "Roles", name, "Ext", "Rights.xml"), rights_xml(rights))
     for name, title, flags in COMMON_MODULES:
         write(os.path.join(out, "CommonModules", name + ".xml"), common_module_xml(name, title, flags))
-        write(os.path.join(out, "CommonModules", name, "Ext", "Module.bsl"),
-              read_text(os.path.join(OWN, "CommonModules", name, "Ext", "Module.bsl")))
+        module = read_text(os.path.join(OWN, "CommonModules", name, "Ext", "Module.bsl"))
+        if name == "mcp_Клиент":
+            module = with_component_platforms(module, component_platforms)
+        write(os.path.join(out, "CommonModules", name, "Ext", "Module.bsl"), module)
     write(os.path.join(out, "CommonForms", SETTINGS_FORM + ".xml"), common_form_xml())
     write(os.path.join(out, "CommonForms", SETTINGS_FORM, "Ext", "Form.xml"), settings_form_body())
     write(os.path.join(out, "CommonForms", SETTINGS_FORM, "Ext", "Form", "Module.bsl"),
