@@ -167,6 +167,10 @@ scripts\build_cfe.ps1 -Designer "C:\Program Files\1cv8\8.3.27.1719\bin\1cv8.exe"
   `build_cfe.ps1` грузит исходник в пустую базу, и модули, которые обращаются к конфигурации, там не проверяются.
 - [scripts/macho_info.py](scripts/macho_info.py) показывает срезы, минимальную macOS, подпись, связанные библиотеки
   и точки входа Native API у dylib из `components-all`, без Mac.
+- Обновлятор-1С («Обновление расширения» в выбранных базах) берёт имя расширения из имени файла. Файл
+  `MCPToolkit_ZUP.cfe` он ставит как новое пустое расширение `MCPToolkit_ZUP`, и загрузка падает с «Расширение с
+  таким именем уже существует». Для него собирайте в папку под конфигурацию с именем расширения:
+  `-Out dist\ZUP\MCPToolkit.cfe`, `-Out dist\BUH\MCPToolkit.cfe`.
 
 Генератор [generator/gen_extension.py](generator/gen_extension.py) берёт обработку из подмодуля `toolkit/`,
 превращает её в `Обработка.mcp_MCPToolkit`, накладывает правки кода тулкита и добавляет свои объекты из

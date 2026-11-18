@@ -235,12 +235,11 @@ PATCHES = [
          new="ВстроенныйСерверЗапущен = Истина;\n"
              "\t\tПодключитьОбработчикОжидания(\"mcp_ПослеЗапускаСервера\", 1, Истина);\n"
              "\t\tМСПСессии = Новый Соответствие;", count=2),
-    dict(name="before the server starts: mandatory token (async start)",
+    # The only entry point of both starts: ЗапуститьВстроенныйСерверСинхронно is called from here alone, so a
+    # second hook there ran mcp_ПередЗапускомСервера twice and logged the version twice.
+    dict(name="before the server starts: mandatory token",
          old="Процедура ЗапуститьВстроенныйСервер()\n",
          new="Процедура ЗапуститьВстроенныйСервер()\n\tmcp_ПередЗапускомСервера();\n", count=1),
-    dict(name="before the server starts: mandatory token (sync start)",
-         old="Процедура ЗапуститьВстроенныйСерверСинхронно()\n",
-         new="Процедура ЗапуститьВстроенныйСерверСинхронно()\n\tmcp_ПередЗапускомСервера();\n", count=1),
     dict(name="start the server when the extension opened the form at login",
          old="Если ЗапускатьСерверПриОткрытии = Истина И НЕ ЭтоЗапускПоПараметруЗапуска(ПараметрЗапуска) Тогда",
          new="Если (ЗапускатьСерверПриОткрытии = Истина ИЛИ mcp_ЗапуститьСерверПриОткрытии())"
@@ -285,6 +284,20 @@ PATCHES = [
              "\t\tИспользоватьТочнуюАнонимизацию = Истина;\n"
              "\t\tПоказатьПредупреждение(, \"Анонимизация данных обязательна по политике MCP этой базы\");\n"
              "\tКонецЕсли;\n", count=1),
+    # Without modality (ЗУП: РежимИспользованияМодальности = НеИспользовать) the synchronous install
+    # УстановитьВнешнююКомпоненту fails, and every new build of a component in a template must be installed once:
+    # the sync start chain then cannot load MCPHttp ("Тип не определен AddIn.MCPHttp.MCPHttpTransport").
+    dict(name="async add-in attach when the configuration forbids modal windows",
+         old="\t\tВозврат Рез <> \"Использовать\";\n\tИсключение\n\t\tВозврат Ложь; // 8.2.x",
+         new="\t\tЕсли Рез <> \"Использовать\" Тогда\n"
+             "\t\t\tВозврат Истина;\n"
+             "\t\tКонецЕсли;\n"
+             "\t\t// Расширение MCPToolkit: без модальности синхронная установка компоненты\n"
+             "\t\t// (УстановитьВнешнююКомпоненту) невозможна, а новую сборку компоненты из макета надо один раз\n"
+             "\t\t// поставить. Поэтому в такой конфигурации компоненты подключаются асинхронно.\n"
+             "\t\tВыполнить(\"Рез = Строка(Метаданные.РежимИспользованияМодальности)\");\n"
+             "\t\tВозврат Рез <> \"Использовать\";\n"
+             "\tИсключение\n\t\tВозврат Ложь; // 8.2.x", count=1),
 ]
 
 # Patches for every form module of the processing; count is the expected total over all forms. Component
@@ -835,6 +848,7 @@ def main():
     for name, title, flags in COMMON_MODULES:
         write(os.path.join(out, "CommonModules", name + ".xml"), common_module_xml(name, title, flags))
         module = read_text(os.path.join(OWN, "CommonModules", name, "Ext", "Module.bsl"))
+        module = module.replace("@ИмяРасширения@", EXT_NAME)
         if name == "mcp_Клиент":
             module = with_component_platforms(module, component_platforms)
         write(os.path.join(out, "CommonModules", name, "Ext", "Module.bsl"), module)
