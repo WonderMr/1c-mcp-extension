@@ -70,7 +70,7 @@ jobs:
           path: components
 
   macos:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -79,6 +79,14 @@ jobs:
         run: for p in patches/*.patch; do git -C toolkit apply --whitespace=nowarn "../$p"; done
       - name: Build components (universal x86_64 + arm64)
         run: bash scripts/build_components.sh components macos-x86_64.dylib
+      - name: Smoke test of ScreenCapture (x86_64 under Rosetta as the 1C client, arm64)
+        run: bash scripts/smoke_screencapture_macos.sh components/ScreenCapture/macos-x86_64.dylib smoke
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screencapture-smoke
+          path: smoke
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
           name: components-macos

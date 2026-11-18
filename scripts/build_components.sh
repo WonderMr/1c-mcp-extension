@@ -5,6 +5,7 @@
 # Usage: scripts/build_components.sh <out dir> <platform file name>
 #   Linux (run inside a manylinux2014 container): linux-x86_64.so, linux-i386.so, linux-ARM64.so
 #   macOS: macos-x86_64.dylib (universal x86_64 + arm64: the 1C client on Apple Silicon is x86_64 under Rosetta)
+# ScreenCapture is built here for macOS only: it has no Linux implementation (patches/ScreenCapture-macos.patch).
 set -euo pipefail
 
 OUT="$(mkdir -p "$1" && cd "$1" && pwd)"
@@ -14,6 +15,7 @@ COMPONENTS="MCPHttpTransport ToonConverter QueryLineageAnalyzer RegexHelper Synt
 
 case "$PLATFORM_FILE" in
   macos-*)
+    COMPONENTS="$COMPONENTS ScreenCapture"
     EXTRA=(-DCMAKE_OSX_ARCHITECTURES="x86_64;arm64" -DCMAKE_OSX_DEPLOYMENT_TARGET=10.15)
     SUFFIX=dylib
     JOBS="$(sysctl -n hw.ncpu)"
